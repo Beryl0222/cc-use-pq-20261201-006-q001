@@ -1,21 +1,34 @@
 import { ContractError, conflict, digest, id, missing, object } from "../contract.js";
 import { DEFAULT_BUDGET, readKernel } from "../operator/execute.js";
-import type { Budget } from "../operator/execute.js";
+import type { Budget, PageResult } from "../operator/execute.js";
 import { layoutKey, readLayout, readRef } from "../operator/layout.js";
+import type { Layout, LayoutRef } from "../operator/layout.js";
 import { profile } from "../operator/profile.js";
-import type { Layout } from "../operator/layout.js";
 import { activate, getLayout, readActivation, readCertificate, releaseUsable } from "../release/catalog.js";
 import type { Release } from "../release/catalog.js";
 import { characterize, readSuite } from "../release/suite.js";
 import type { Suite, SuiteSummary } from "../release/suite.js";
 import { qualify } from "../release/verify.js";
 import type { Qualification } from "../release/verify.js";
+import { qualifyLocalization, readLocQualRequest } from "../release/localizeVerify.js";
+import type { LocalizationQualification } from "../release/localizeVerify.js";
+import { analyzeLocalization, readLocBudget } from "../operator/localization.js";
+import type { Localization } from "../operator/localization.js";
 import { executeBatch, readPages, readRun, runHeader } from "./batch.js";
 import type { Run, RunHeader } from "./batch.js";
 import { replayRun } from "./replay.js";
 import { checkReview, readReview, reviewKey, reviewQueue } from "./review.js";
 import type { ReviewInput } from "./review.js";
 import { GENESIS, Journal } from "./journal.js";
+import {
+  buildView,
+  heatmapRefFromPage,
+  mergeObservations,
+  readEvaluateLocalization,
+  readRegisterLocalization,
+  readUpdateLocalization,
+} from "./localizations.js";
+import type { LocalizationCase, LocalizationView } from "./localizations.js";
 
 interface RegisteredSuite {
   suite: Suite;
@@ -26,9 +39,12 @@ type Event =
   | { type: "layout"; layout: Layout }
   | { type: "suite"; registered: RegisteredSuite }
   | { type: "qualification"; report: Qualification }
+  | { type: "localization_qualification"; report: LocalizationQualification }
   | { type: "release"; release: Release }
   | { type: "run"; run: Run }
-  | { type: "review"; review: ReviewInput };
+  | { type: "review"; review: ReviewInput }
+  | { type: "localization"; case: LocalizationCase }
+  | { type: "localization_update"; case: LocalizationCase };
 
 interface Change<T> {
   result: T;
@@ -41,9 +57,11 @@ export class Workbench {
   private readonly layouts = new Map<string, Layout>();
   private readonly suites = new Map<string, RegisteredSuite>();
   private readonly reports = new Map<string, Qualification>();
+  private readonly locReports = new Map<string, LocalizationQualification>();
   private readonly releases = new Map<string, Release[]>();
   private readonly runs = new Map<string, Run>();
   private readonly reviews = new Map<string, Map<string, ReviewInput>>();
+  private readonly localizations = new Map<string, LocalizationCase>();
   private readonly journal: Journal<Event>;
   private readonly budget: Readonly<Budget>;
   private index = 0;
@@ -106,6 +124,17 @@ export class Workbench {
         this.reports.set(report.certificate, report);
         return;
       }
+      case "localization_qualification": {
+        const { report } = event;
+        const suite = this.suites.get(report.suite.id);
+        if (this.locReports.has(report.certificate) || !suite
+            || suite.summary.fingerprint !== report.suite.fingerprint
+            || !this.layouts.has(layoutKey(report.layout))) {
+          this.broken("定位校验证明重复或引用无效");
+        }
+        this.locReports.set(report.certificate, report);
+        return;
+      }
       case "release": {
         const { release } = event;
         const history = this.releases.get(release.layout.id) ?? [];
@@ -113,6 +142,12 @@ export class Workbench {
         if (release.generation !== history.length + 1 || !report?.passed
             || layoutKey(report.layout) !== layoutKey(release.layout)) {
           this.broken("发布记录缺代或未引用有效证明");
+        }
+        if (release.localizationCertificate) {
+          const locReport = this.locReports.get(release.localizationCertificate);
+          if (!locReport?.passed || layoutKey(locReport.layout) !== layoutKey(release.layout)) {
+            this.broken("发布记录引用的定位适用证明无效");
+          }
         }
         history.push(release);
         this.releases.set(release.layout.id, history);
@@ -143,6 +178,22 @@ export class Workbench {
         checkReview(run, getLayout(this.layouts, run.layout), review);
         entries.set(key, review);
         this.reviews.set(review.run, entries);
+        return;
+      }
+      case "localization": {
+        const record = event.case;
+        if (this.localizations.has(record.id) || !this.layouts.has(layoutKey(record.layout))) {
+          this.broken("定位案例重复或缺少版式");
+        }
+        this.localizations.set(record.id, record);
+        return;
+      }
+      case "localization_update": {
+        const record = event.case;
+        if (!this.localizations.has(record.id)) {
+          this.broken("定位补测引用了不存在的案例");
+        }
+        this.localizations.set(record.id, record);
         return;
       }
       default:
@@ -248,6 +299,12 @@ export class Workbench {
         return { result: { data: prior, replay: true } };
       }
       getLayout(this.layouts, input.layout);
+      if (input.localizationCertificate !== undefined) {
+        const locReport = this.locReports.get(input.localizationCertificate);
+        if (!locReport?.passed || layoutKey(locReport.layout) !== layoutKey(input.layout)) {
+          conflict("该版式修订缺少匹配的通过定位适用证明");
+        }
+      }
       const report = this.reports.get(input.certificate);
       const release = activate(history.at(-1), input, report, this.budget);
       return { result: { data: release, replay: false }, event: { type: "release", release } };
@@ -293,6 +350,9 @@ export class Workbench {
         }
         releaseUsable(release, this.budget);
         layout = getLayout(this.layouts, release.layout);
+        if (request.pages.some(page => page.localization) && !release.localizationCertificate) {
+          conflict("正式批次包含纵向定位页面，但当前发布代缺少已验证的定位适用条件");
+        }
         kernel = release.kernel;
       } else {
         layout = getLayout(this.layouts, request.target);
@@ -354,5 +414,198 @@ export class Workbench {
       missing("未找到该批次的页面证据");
     }
     return structuredClone(result);
+  }
+
+  /* ---------------- 纵向定位案例与补测 ---------------- */
+
+  verifyLocalization(value: unknown): Registration<LocalizationQualification> {
+    const request = readLocQualRequest(value);
+    return this.transact<Registration<LocalizationQualification>>(() => {
+      const registered = this.suites.get(request.suite);
+      if (!registered) {
+        missing("未登记该校验集");
+      }
+      const layout = getLayout(this.layouts, registered.suite.layout);
+      const report = qualifyLocalization(registered.suite, registered.summary.fingerprint, layout, request, this.budget);
+      const current = this.locReports.get(report.certificate);
+      return {
+        result: { data: current ?? report, replay: Boolean(current) },
+        event: current ? undefined : { type: "localization_qualification", report },
+      };
+    });
+  }
+
+  localizationQualification(certificate: string): LocalizationQualification {
+    this.refresh();
+    const value = this.locReports.get(readCertificate(certificate));
+    if (!value) {
+      missing("未登记该定位校验证明");
+    }
+    return structuredClone(value);
+  }
+
+  registerLocalization(value: unknown): Registration<LocalizationView> {
+    const request = readRegisterLocalization(value);
+    const fingerprint = digest(request);
+    return this.transact<Registration<LocalizationView>>(() => {
+      const existing = this.localizations.get(request.id);
+      if (existing) {
+        if (existing.inputDigest !== fingerprint) {
+          conflict("定位标识已经绑定其他定位资料或热图");
+        }
+        const layout = getLayout(this.layouts, existing.layout);
+        return { result: { data: buildView(existing, layout, this.budget, { replay: true }), replay: true } };
+      }
+      const layout = getLayout(this.layouts, request.layout);
+      let provenanceRun: Run | undefined;
+      if (request.source) {
+        provenanceRun = this.runs.get(request.source.run);
+        if (!provenanceRun || !provenanceRun.pages.some(page => page.id === request.source!.page)) {
+          missing("定位资料引用的批次页面不存在");
+        }
+      }
+      const heatmap = heatmapRefFromPage(request.page, provenanceRun, request.source?.page);
+      const initial: Localization = request.localization;
+      // 首次登记即做可行性接纳：矛盾资料直接拒收，不入账。
+      const locBudget = readLocBudget(request.budget, this.budget);
+      buildView(
+        {
+          id: request.id,
+          inputDigest: fingerprint,
+          layout: request.layout,
+          heatmap,
+          page: request.page,
+          points: initial.points,
+          encoder: initial.encoder,
+          versions: [],
+        },
+        layout,
+        this.budget,
+        { locBudget },
+      );
+      const record: LocalizationCase = {
+        id: request.id,
+        inputDigest: fingerprint,
+        layout: request.layout,
+        heatmap,
+        page: request.page,
+        points: initial.points.map(point => ({ ...point, observed: point.observed ? [...point.observed] as [number, number] : null })),
+        encoder: initial.encoder.map(step => ({ ...step })),
+        versions: [{
+          version: 1,
+          localization: structuredClone(initial),
+          change: { version: 1, addedPoints: [], tightenedPoints: [], addedEncoderRows: [], tightenedEncoderRows: [] },
+        }],
+      };
+      const view = buildView(record, layout, this.budget, { locBudget });
+      return { result: { data: view, replay: false }, event: { type: "localization", case: record } };
+    });
+  }
+
+  listLocalizations(): Array<{
+    id: string;
+    layout: LayoutRef;
+    heatmapDigest: string;
+    version: number;
+    points: number;
+    observedPoints: number;
+  }> {
+    this.refresh();
+    return [...this.localizations.values()].map(record => ({
+      id: record.id,
+      layout: record.layout,
+      heatmapDigest: record.heatmap.digest,
+      version: record.versions.length,
+      points: record.points.length,
+      observedPoints: record.points.filter(point => point.observed !== null).length,
+    }));
+  }
+
+  localization(idValue: string, options: { version?: number; budget?: unknown } = {}): LocalizationView {
+    this.refresh();
+    const record = this.requireLocalization(idValue);
+    const layout = getLayout(this.layouts, record.layout);
+    const locBudget = options.budget === undefined
+      ? undefined
+      : readLocBudget(options.budget, this.budget);
+    return structuredClone(buildView(record, layout, this.budget, { version: options.version, locBudget }));
+  }
+
+  updateLocalization(idValue: string, value: unknown): LocalizationView & { changed: boolean } {
+    const update = readUpdateLocalization(value);
+    return this.transact<{ data: LocalizationView & { changed: boolean }; replay: boolean }>(() => {
+      this.refresh();
+      const record = this.requireLocalization(idValue);
+      const layout = getLayout(this.layouts, record.layout);
+      const merged = mergeObservations(record, update);
+      if (!merged) {
+        conflict("补测区间与已接受的定位证据不相交，不能改变原定位事实");
+      }
+      const sameAsCurrent = digest(merged.localization) === digest({
+        points: record.points,
+        encoder: record.encoder,
+      });
+      if (sameAsCurrent) {
+        const view = buildView(record, layout, this.budget, { changed: false });
+        return { result: { data: { ...view, changed: false }, replay: true } };
+      }
+      const nextVersion = record.versions.length + 1;
+      const next: LocalizationCase = {
+        ...record,
+        points: merged.localization.points,
+        encoder: merged.localization.encoder,
+        versions: [...record.versions, {
+          version: nextVersion,
+          localization: merged.localization,
+          change: { ...merged.change, version: nextVersion },
+        }],
+      };
+      // 合并后的整页约束必须仍可行；矛盾补测在此被拒收且不写事件。
+      try {
+        const locBudget = readLocBudget(update.budget, this.budget);
+        buildView(next, layout, this.budget, { locBudget });
+      } catch (error) {
+        if (error instanceof ContractError && error.code === "localization_contradiction") {
+          conflict("补测使定位约束相互矛盾，原定位事实保持不变");
+        }
+        throw error;
+      }
+      const locBudget = readLocBudget(update.budget, this.budget);
+      const view = buildView(next, layout, this.budget, { changed: true, locBudget });
+      return {
+        result: { data: { ...view, changed: true }, replay: false },
+        event: { type: "localization_update", case: next },
+      };
+    }).data;
+  }
+
+  evaluateLocalization(value: unknown): PageResult {
+    const request = readEvaluateLocalization(value);
+    this.refresh();
+    const layout = getLayout(this.layouts, request.layout);
+    const locBudget = readLocBudget(request.budget, this.budget);
+    return structuredClone(analyzeLocalization(layout, request.page, request.localization, locBudget));
+  }
+
+  diagnosisLocalization(idValue: string, options: { version?: number; budget?: unknown } = {}) {
+    const view = this.localization(idValue, options);
+    return {
+      id: view.id,
+      version: view.version,
+      constraintDigest: view.report.constraintDigest,
+      budget: view.report.budget,
+      coverageQuestions: view.report.coverageQuestions,
+      localizationQuestions: view.report.localizationQuestions,
+      points: view.report.points,
+      suggestions: view.report.suggestions,
+    };
+  }
+
+  private requireLocalization(idValue: string): LocalizationCase {
+    const result = this.localizations.get(id(idValue, "localization"));
+    if (!result) {
+      missing("未找到该定位案例");
+    }
+    return result;
   }
 }

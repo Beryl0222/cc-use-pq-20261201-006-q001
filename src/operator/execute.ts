@@ -9,10 +9,13 @@ import { checkAlignment } from "./layout.js";
 import type { Layout, Page } from "./layout.js";
 import { planStripes, stripePool } from "./stripes.js";
 import type { StripePlan } from "./stripes.js";
+import { planWarp, runWarpPage, RUN_LOC_MAPPINGS } from "./localization.js";
+import type { LocalizationReport, WarpPlan } from "./localization.js";
 
 export const KERNELS = ["auto", "sparse", "integral", "striped"] as const;
 export type KernelRequest = typeof KERNELS[number];
 export type Kernel = Exclude<KernelRequest, "auto">;
+export type ExecutionKernel = Kernel | "warp";
 
 export interface Budget {
   scratchBytes: number;
@@ -22,7 +25,7 @@ export interface Budget {
 export const DEFAULT_BUDGET: Readonly<Budget> = { scratchBytes: 4 * 1024 * 1024, visits: 4_000_000 };
 
 interface Candidate {
-  kernel: Kernel;
+  kernel: ExecutionKernel;
   scratchBytes: number;
   reservedVisits: number;
   stripes?: StripePlan;
@@ -31,15 +34,17 @@ interface Candidate {
 export interface PagePlan extends Candidate {
   page: Page;
   data: PageGeometry;
+  warp?: WarpPlan;
 }
 
 export interface PageResult {
   id: string;
-  kernel: Kernel;
+  kernel: ExecutionKernel;
   scratchBytes: number;
   reservedVisits: number;
   pixelVisits: number;
   questions: QuestionResult[];
+  localization?: LocalizationReport;
 }
 
 export function readKernel(value: unknown): KernelRequest {
@@ -86,6 +91,22 @@ export function planPages(
   for (const page of pages) {
     checkAlignment(layout, page);
     const data = geometry(layout, page);
+    if (page.localization) {
+      const warp = planWarp(layout, page, page.localization, {
+        visits: availableVisits,
+        mappings: RUN_LOC_MAPPINGS,
+      });
+      availableVisits -= warp.visits;
+      plans.push({
+        page,
+        data,
+        kernel: "warp",
+        scratchBytes: 0,
+        reservedVisits: warp.visits,
+        warp,
+      });
+      continue;
+    }
     const selected = choosePlan(page, data, kernel, { ...budget, visits: availableVisits });
     availableVisits -= selected.reservedVisits;
     plans.push({ page, data, ...selected });
@@ -101,10 +122,15 @@ function pooler(plan: PagePlan): (window: Window) => WindowPool {
       return stripePool(plan.page, plan.data, plan.stripes!);
     case "sparse":
       return window => sparsePool(plan.page, window);
+    case "warp":
+      throw new ContractError("operator_budget", "形变定位路径不使用矩形窗口归约");
   }
 }
 
 export function runPage(layout: Layout, plan: PagePlan): PageResult {
+  if (plan.kernel === "warp" && plan.warp) {
+    return runWarpPage(layout, plan.page, plan.warp);
+  }
   const pool = pooler(plan);
   const questions = layout.questions.map((question, index) => {
     const choices = question.choices.map((choice, position) => {

@@ -16,6 +16,33 @@ export interface PageGeometry {
   integralBytes: number;
 }
 
+export interface ReferenceWindow {
+  core: Rect;
+  outer: Rect;
+  ring: Rect[];
+  coreSize: number;
+  ringSize: number;
+}
+
+function ringBands(core: Rect, outer: Rect): Rect[] {
+  return bandParts(core, outer).filter(part => area(part) > 0);
+}
+
+/** 未做整数偏移与裁剪的参考坐标窗口，供纵向形变映射按实际覆盖取证。 */
+export function referenceGeometry(layout: Layout): ReferenceWindow[][] {
+  return layout.questions.map(question => question.choices.map(choice => {
+    const outer = expand(choice.core, choice.border);
+    const coreSize = area(choice.core);
+    return {
+      core: { ...choice.core },
+      outer,
+      ring: ringBands(choice.core, outer),
+      coreSize,
+      ringSize: area(outer) - coreSize,
+    };
+  }));
+}
+
 function clipped(rect: Rect, page: Page): Rect {
   function bound(value: number, offset: number, limit: number): number {
     return Math.max(0, Math.min(limit, value + offset));

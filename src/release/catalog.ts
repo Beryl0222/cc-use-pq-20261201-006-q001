@@ -12,12 +12,15 @@ export interface Release {
   kernel: KernelRequest;
   operatorVersion: string;
   budget: Budget;
+  /** 正式批次含纵向定位页面时，必须引用通过的定位适用条件证明。 */
+  localizationCertificate?: string;
 }
 
 export interface Activation {
   layout: LayoutRef;
   generation: number;
   certificate: string;
+  localizationCertificate?: string;
 }
 
 export function readCertificate(value: unknown): string {
@@ -28,11 +31,14 @@ export function readCertificate(value: unknown): string {
 }
 
 export function readActivation(value: unknown): Activation {
-  const row = object(value, "activation", ["layout", "generation", "certificate"]);
+  const row = object(value, "activation", ["layout", "generation", "certificate", "localizationCertificate"]);
   return {
     layout: readRef(row.layout),
     generation: integer(row.generation, "generation", 0, Number.MAX_SAFE_INTEGER - 1),
     certificate: readCertificate(row.certificate),
+    localizationCertificate: row.localizationCertificate === undefined
+      ? undefined
+      : readCertificate(row.localizationCertificate),
   };
 }
 
@@ -68,6 +74,7 @@ export function activate(
     kernel: report.kernel,
     operatorVersion: report.operatorVersion,
     budget: { ...budget },
+    ...(input.localizationCertificate ? { localizationCertificate: input.localizationCertificate } : {}),
   };
 }
 

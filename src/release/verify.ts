@@ -59,7 +59,14 @@ function emptyGroup(): GroupResult {
       review: { blank: 0, marked: 0, review: 0 },
     },
     wrongMarks: 0,
-    reviewReasons: { coverage: 0, uncertain: 0, close_single: 0, too_many_marks: 0 },
+    reviewReasons: {
+      coverage: 0,
+      uncertain: 0,
+      close_single: 0,
+      too_many_marks: 0,
+      localization: 0,
+      localization_budget: 0,
+    },
     unsafeAcceptances: 0,
   };
 }

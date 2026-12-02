@@ -2,6 +2,7 @@ import type { Window } from "./geometry.js";
 import { PROBABILITY_SCALE } from "./kernels.js";
 import type { WindowPool } from "./kernels.js";
 import type { Question, Rule } from "./layout.js";
+import type { QuestionVerdict } from "./localization.js";
 
 export interface ChoiceEvidence {
   id: string;
@@ -15,7 +16,27 @@ export interface ChoiceEvidence {
 }
 
 export type DecisionKind = "blank" | "marked" | "review";
-export type ReviewReason = "coverage" | "uncertain" | "close_single" | "too_many_marks";
+export type ReviewReason =
+  | "coverage"
+  | "uncertain"
+  | "close_single"
+  | "too_many_marks"
+  | "localization"
+  | "localization_budget";
+
+export const REVIEW_REASON_ORDER: readonly ReviewReason[] = [
+  "coverage",
+  "uncertain",
+  "close_single",
+  "too_many_marks",
+  "localization",
+  "localization_budget",
+];
+
+export function orderedReasons(reasons: Iterable<ReviewReason>): ReviewReason[] {
+  const present = new Set<ReviewReason>(reasons);
+  return REVIEW_REASON_ORDER.filter(reason => present.has(reason));
+}
 
 export interface QuestionResult {
   id: string;
@@ -23,6 +44,8 @@ export interface QuestionResult {
   reasons: ReviewReason[];
   marks: string[];
   choices: ChoiceEvidence[];
+  /** 仅纵向定位（形变映射）路径存在：同一整页映射集合下的稳健性判读。 */
+  localization?: QuestionVerdict;
 }
 
 function mean(count: number, sum: number): number | null {

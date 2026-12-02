@@ -1,4 +1,6 @@
 import { digest, id, integer, list, object, real, reject, unique } from "../contract.js";
+import { readLocalizationShape } from "./localization.js";
+import type { Localization } from "./localization.js";
 
 export interface Rect {
   x0: number;
@@ -48,6 +50,8 @@ export interface Page {
   dx: number;
   dy: number;
   logits: (number | null)[];
+  /** 可选的纵向定位资料；缺省时走原有整数偏移契约。 */
+  localization?: Localization;
 }
 
 export const MAX_PIXELS = 262_144;
@@ -166,7 +170,7 @@ export function layoutKey(ref: LayoutRef): string {
 }
 
 export function readPage(value: unknown, path: string): Page {
-  const row = object(value, path, ["id", "width", "height", "dx", "dy", "logits"]);
+  const row = object(value, path, ["id", "width", "height", "dx", "dy", "logits", "localization"]);
   const width = integer(row.width, path + ".width", 1, 1024);
   const height = integer(row.height, path + ".height", 1, 1024);
   const size = width * height;
@@ -176,7 +180,7 @@ export function readPage(value: unknown, path: string): Page {
   const logits = list(row.logits, path + ".logits", size, size).map((sample, index) => (
     sample === null ? null : Math.fround(real(sample, `${path}.logits[${index}]`, -32, 32))
   ));
-  return {
+  const page: Page = {
     id: id(row.id, path + ".id"),
     width,
     height,
@@ -184,6 +188,10 @@ export function readPage(value: unknown, path: string): Page {
     dy: integer(row.dy, path + ".dy", -MAX_SHIFT, MAX_SHIFT),
     logits,
   };
+  if (row.localization !== undefined) {
+    page.localization = readLocalizationShape(row.localization, path + ".localization", height);
+  }
+  return page;
 }
 
 export function checkAlignment(layout: Layout, page: Page): void {

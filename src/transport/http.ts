@@ -124,6 +124,26 @@ function queue(url: URL, service: Workbench, run: string): Reply {
   return reply(service.queue(run, offset, limit, state === "pending"));
 }
 
+function localizationQuery(url: URL): { version?: number } {
+  const options = url.searchParams;
+  const keys = [...options.keys()];
+  if (keys.some(key => key !== "version") || new Set(keys).size !== keys.length) {
+    reject("定位查询仅接受一个 version");
+  }
+  if (!options.has("version")) {
+    return {};
+  }
+  return { version: decimal(options.get("version"), "version", 1, 1_000_000_000) };
+}
+
+function localizationGet(url: URL, service: Workbench, id: string): Reply {
+  return reply(service.localization(id, localizationQuery(url)));
+}
+
+function localizationDiagnosis(url: URL, service: Workbench, id: string): Reply {
+  return reply(service.diagnosisLocalization(id, localizationQuery(url)));
+}
+
 async function route(request: IncomingMessage, service: Workbench): Promise<Reply> {
   const url = new URL(request.url ?? "/", "http://localhost");
   const [prefix, collection, key, segment, item] = readParts(url);
@@ -137,6 +157,12 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
   if (request.method === "GET" && collection === "runs" && segment === "reviews" && count === 4) {
     return queue(url, service, key);
   }
+  if (request.method === "GET" && collection === "localizations" && count === 3) {
+    return localizationGet(url, service, key);
+  }
+  if (request.method === "GET" && collection === "localizations" && segment === "diagnosis" && count === 4) {
+    return localizationDiagnosis(url, service, key);
+  }
   noQuery(url);
   if (request.method === "POST" && count === 2) {
     switch (collection) {
@@ -146,6 +172,8 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
         return registered(service.registerSuite(await body(request, false)));
       case "qualifications":
         return registered(service.verify(await body(request, false)));
+      case "localization-qualifications":
+        return registered(service.verifyLocalization(await body(request, false)));
       case "releases":
         return registered(service.publish(await body(request, false)));
       case "runs":
@@ -156,9 +184,27 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
         return registered(service.submitReview(await body(request, false)));
       case "profiles":
         return reply(service.profile(await body(request, false)));
+      case "localizations":
+        return registered(service.registerLocalization(await body(request, false)));
+    }
+  }
+  if (request.method === "POST" && collection === "localizations" && count === 3 && key === "evaluate") {
+    return reply(service.evaluateLocalization(await body(request, false)));
+  }
+  if (request.method === "POST" && collection === "localizations" && count === 4) {
+    if (segment === "observations") {
+      return reply(service.updateLocalization(key, await body(request, false)));
+    }
+    if (segment === "analyze") {
+      const payload = await body(request, false);
+      const options = payload && typeof payload === "object" ? payload as Record<string, unknown> : {};
+      return reply(service.localization(key, options));
     }
   }
   if (request.method === "GET") {
+    if (collection === "localizations" && count === 2) {
+      return reply(service.listLocalizations());
+    }
     if (collection === "layouts" && count === 4) {
       return reply(service.layout(key, decimal(segment, "revision", 1, 2_147_483_647)));
     }
@@ -171,6 +217,8 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
           return reply(service.suite(key));
         case "qualifications":
           return reply(service.qualification(key));
+        case "localization-qualifications":
+          return reply(service.localizationQualification(key));
         case "runs":
           return reply(service.run(key));
       }
